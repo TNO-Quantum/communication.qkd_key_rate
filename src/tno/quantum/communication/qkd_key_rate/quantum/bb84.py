@@ -266,6 +266,10 @@ def solve_lp(
     Raises:
         ValueError: If intensity not same size as program coefficients.
         OptimizationError: in case no solution was found for the LP.
+
+    The LP is solved in rescaled form, so that the solver tolerances act relative
+    to the observed gains. The returned ``x``, ``fun`` and ``slack`` are those of
+    the unscaled LP; other fields refer to the rescaled LP.
     """
     if len(mu) != len(program_coefficients):
         error_msg = "Intensity not compatible with program coefficients."
@@ -273,16 +277,44 @@ def solve_lp(
 
     # Determine the LP-constraints
     Lb = lower_bound_matrix_gain(max_num_photons, mu)
-    Uv = 1 - np.sum(Lb, axis=1)
+    # Probability of more than max_num_photons photons per intensity. Computed
+    # directly: 1 - sum(Lb) loses values below ~1e-16 and can come out negative.
+    Uv = scipy.stats.poisson.sf(max_num_photons, mu)
 
-    lower_bound = np.zeros(max_num_photons + 1)
-    upper_bound = np.ones(max_num_photons + 1)
+    program_coefficients = np.asarray(program_coefficients, dtype=np.float64)
+    a_ub = np.vstack((Lb, -Lb))
+    b_ub = np.concatenate((program_coefficients, -program_coefficients + Uv))
+    c = np.hstack((target_vacuum, target_single, np.zeros(max_num_photons - 1)))
+
+    # The gains can be 1e-7 or smaller, the size of the solver's absolute
+    # feasibility tolerances. Rescale the LP so that it does not depend on the
+    # absolute size of the gains:
+    # - each yield by its upper bound implied by the gains, min_j Q_j / P(m | mu_j),
+    #   capped at 1,
+    # - each constraint row by its largest coefficient,
+    # - the objective by its largest coefficient.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        implied_bound = np.where(
+            (Lb > 0) & (program_coefficients[:, None] > 0),
+            program_coefficients[:, None] / Lb,
+            np.inf,
+        ).min(axis=0)
+    variable_scale = np.where(
+        np.isfinite(implied_bound) & (implied_bound > 0),
+        np.minimum(implied_bound, 1),
+        1,
+    )
+    a_ub = a_ub * variable_scale
+    row_scale = np.max(np.abs(a_ub), axis=1)
+    row_scale[row_scale == 0] = 1
+    c = c * variable_scale
+    objective_scale = float(np.max(np.abs(c))) or 1.0
 
     args = dict(  # noqa: C408
-        c=np.hstack((target_vacuum, target_single, np.zeros(max_num_photons - 1))),
-        A_ub=np.vstack((Lb, -Lb)),
-        b_ub=np.concatenate((program_coefficients, -program_coefficients + Uv)),
-        bounds=np.vstack((lower_bound, upper_bound)).T,
+        c=c / objective_scale,
+        A_ub=a_ub / row_scale[:, None],
+        b_ub=b_ub / row_scale,
+        bounds=np.vstack((np.zeros(max_num_photons + 1), 1 / variable_scale)).T,
     )
 
     # Optimize the LP
@@ -290,6 +322,11 @@ def solve_lp(
     if result.status != 0:
         error_msg = f"No solution was found for the linear problem. {result.message}"
         raise OptimizationError(error_msg)
+
+    # Undo the rescaling
+    result.x = result.x * variable_scale
+    result.fun = float(result.fun) * objective_scale
+    result.slack = result.slack * row_scale
     return result
 
 
